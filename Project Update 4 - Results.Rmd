@@ -1,0 +1,132 @@
+---
+title: "Project Update 4: Results"
+subtitle: "STAT 325 --- Data Analysis and Linear Models"
+author: "Ravi Corrie"
+date: "November 22, 2026"
+output: pdf_document
+geometry: margin=0.75in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{table}{H}
+  - \makeatletter\def\verbatim@font{\footnotesize\ttfamily}\makeatother
+  - \let\oldShaded\Shaded\let\endoldShaded\endShaded
+  - \renewenvironment{Shaded}{\footnotesize\oldShaded}{\endoldShaded}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+                      comment = "")
+options(knitr.kable.NA = "")
+```
+
+```{r data}
+library(tidyverse); library(MASS); library(car); library(knitr)
+select <- dplyr::select
+pitchers <- read.csv("mlb_2026_pitchers.csv") %>%
+  filter(innings_pitched_decimal >= 40) %>%
+  mutate(ip = innings_pitched_decimal,
+         K9 = 9 * strikeOuts / ip, BB9 = 9 * baseOnBalls / ip,
+         HR9 = 9 * homeRuns / ip, HBP9 = 9 * hitBatsmen / ip, GOAO = groundOutsToAirouts,
+         hand = factor(throws, levels = c("R", "L"), labels = c("Right", "Left")),
+         role = factor(ifelse(gamesStarted >= gamesPlayed / 2, "Starter", "Reliever"))) %>%
+  select(name, ERA = era, ip, K9, BB9, HR9, HBP9, GOAO, hand, role)
+```
+
+## Results
+
+Because ERA is a continuous, positive response, we began with a multiple linear regression of ERA on all seven candidate predictors (strikeout, walk, home run, and hit-batter rates per nine innings, the ground-out-to-air-out ratio, throwing hand, and role). This model explains 53.8% of the variation in ERA, and every variance inflation factor is below 1.3, so multicollinearity is not a concern.
+
+There were contextual reasons to expect interactions. A reliever who enters with runners on base is not charged for them if they score, while a starter tires and faces the same lineup repeatedly, so a walk or home run could cost starters and relievers a different number of earned runs. Left-handed pitchers are often brought in to face left-handed hitters, so their rates come against a different mix of batters. However, partial F-tests found no evidence that the effects of the five rates differ by role (F = 0.40, p = 0.848) or by throwing hand (F = 0.76, p = 0.576). The ground-out-to-air-out ratio (p = 0.964) and throwing hand (p = 0.576) were not significant, and dropping both together did not worsen the model (F = 0.16, p = 0.854). Stepwise selection by AIC removed the same two predictors, and the reduced model has a lower AIC (939.7 vs. 943.4). A pitcher's ground-ball tendency therefore adds nothing beyond his strikeout, walk, home run, and hit-batter rates.
+
+```{r selection}
+full_main <- lm(ERA ~ K9 + BB9 + HR9 + HBP9 + GOAO + hand + role, data = pitchers)
+reduced   <- lm(ERA ~ K9 + BB9 + HR9 + HBP9 + role, data = pitchers)
+final     <- lm(sqrt(ERA) ~ K9 + BB9 + HR9 + HBP9 + role, data = pitchers)   ## see below
+role_int  <- update(full_main, . ~ (K9 + BB9 + HR9 + HBP9 + GOAO) * role + hand)
+hand_int  <- update(full_main, . ~ (K9 + BB9 + HR9 + HBP9 + GOAO) * hand + role)
+f_test <- function(small, big) round(unlist(anova(small, big)[2, c("Df", "F", "Pr(>F)")]), 3)
+rbind(role_int = f_test(full_main, role_int), hand_int = f_test(full_main, hand_int),
+      drop_GOAO_hand = f_test(reduced, full_main))
+round(c(R2_full = summary(full_main)$r.squared, max_VIF = max(vif(full_main)),
+        p_GOAO = summary(full_main)$coef["GOAO", 4], p_hand = summary(full_main)$coef["handLeft", 4],
+        AIC_reduced = AIC(reduced), AIC_full = AIC(full_main)), 3)
+formula(stepAIC(full_main, direction = "both", trace = 0))
+```
+
+The residuals of the reduced model were right-skewed (Shapiro-Wilk p < 0.001; top row of Figure 1). The Box-Cox log-likelihood peaked at $\hat\lambda = 0.54$ with a 95% confidence interval of 0.33 to 0.75, which excludes 1, so we refit the model with $\sqrt{\text{ERA}}$ as the response. The normal quantile plot is now close to a straight line (bottom row of Figure 1). Shapiro-Wilk still rejects (W = 0.990, p = 0.009), but with 389 pitchers the t- and F-tests are robust to a departure this mild. The residuals show no strong pattern against the fitted values (score test p = 0.316), but their variance is larger for relievers than for starters ($\chi^2$ = 20.58, p < 0.001), as expected since a reliever's ERA rests on far fewer innings. Refitting with each pitcher weighted by his innings pitched left every predictor significant (all p < 0.005) with similar coefficients, so this does not change our conclusions. Repeating the selection tests on the square-root scale gave the same results (all p > 0.5). No pitcher is influential (largest Cook's distance 0.033, against a cutoff of 0.89). Four relievers have studentized residuals beyond $\pm 3$, but their ERAs are plausible for 41 to 64 innings, and removing them changes no coefficient by more than 0.05, so they were kept.
+
+```{r fig1, fig.cap = "Residual diagnostics before (top) and after (bottom) the square-root transformation.", fig.width = 7, fig.height = 3.6, fig.pos = "H", echo = FALSE}
+diag_df <- bind_rows(
+  tibble(model = "Response: ERA", fitted = fitted(reduced), resid = rstandard(reduced)),
+  tibble(model = "Response: square root of ERA", fitted = fitted(final), resid = rstandard(final))) %>%
+  mutate(role = rep(pitchers$role, 2))
+plot_df <- bind_rows(
+  mutate(diag_df, panel = "Residuals vs. fitted values", x = fitted),
+  diag_df %>% group_by(model) %>%
+    mutate(panel = "Normal quantile plot", x = qnorm(ppoints(n()))[rank(resid)]) %>% ungroup()) %>%
+  mutate(panel = factor(panel, levels = c("Residuals vs. fitted values", "Normal quantile plot")))
+ggplot(plot_df, aes(x, resid, colour = role)) +
+  geom_point(alpha = 0.6, size = 0.8) +
+  geom_hline(data = filter(plot_df, panel == "Residuals vs. fitted values"),
+             aes(yintercept = 0), linetype = "dashed") +
+  geom_abline(data = filter(plot_df, panel == "Normal quantile plot"), aes(slope = 1, intercept = 0)) +
+  facet_wrap(model ~ panel, ncol = 2, scales = "free_x") +
+  labs(x = "Fitted value (left) or theoretical normal quantile (right)",
+       y = "Standardized residual", colour = "Role") + theme_bw(base_size = 10) +
+  theme(legend.position = "bottom", legend.margin = margin(0, 0, 0, 0))
+```
+
+```{r assumptions}
+bc <- boxcox(reduced, lambda = seq(0, 1.5, by = 0.01), plotit = FALSE)
+weighted <- update(final, weights = ip)
+sq_main  <- update(full_main, sqrt(ERA) ~ .)
+n <- nrow(pitchers); k <- length(coef(final)); big <- abs(rstudent(final)) > 3
+round(c(SW_p_before = shapiro.test(resid(reduced))$p.value,
+        lambda_hat = bc$x[which.max(bc$y)], range(bc$x[bc$y > max(bc$y) - qchisq(0.95, 1) / 2]),
+        SW_W_after = unname(shapiro.test(resid(final))$statistic),
+        SW_p_after = shapiro.test(resid(final))$p.value, ncv_fitted_p = ncvTest(final)$p,
+        ncv_role_chisq = ncvTest(final, ~ role)$ChiSquare, ncv_role_p = ncvTest(final, ~ role)$p,
+        max_weighted_p = max(summary(weighted)$coef[-1, 4]),
+        max_cooks = max(cooks.distance(final)), cooks_cutoff = qf(0.5, k, n - k)), 4)
+rbind(role_int = f_test(sq_main, update(role_int, sqrt(ERA) ~ .)),
+      hand_int = f_test(sq_main, update(hand_int, sqrt(ERA) ~ .)),
+      drop_GOAO_hand = f_test(final, sq_main))
+pitchers[big, c("name", "ERA", "ip")]
+round(max(abs(coef(final) - coef(update(final, subset = !big)))), 3)
+```
+
+The final model explains 54.9% of the variation in $\sqrt{\text{ERA}}$ (F = 93.05 on 5 and 383 df, p < 0.001), and every predictor is significant at the 1% level (Table 1):
+$$
+\widehat{\sqrt{\text{ERA}}} = 1.537 - 0.041\,\text{K/9} + 0.095\,\text{BB/9} + 0.350\,\text{HR/9} + 0.120\,\text{HBP/9} + 0.065\,\text{Starter},
+$$
+where Starter is 1 for a starter and 0 for a reliever. Since the response is on the square-root scale, the last column of Table 1 gives the change in ERA for a pitcher starting at the median ERA of 3.86, $(\sqrt{3.86} + \hat\beta)^2 - 3.86$. For that pitcher, one more home run per nine innings adds about 1.50 runs, one more hit batter 0.49, and one more walk 0.38, while one more strikeout removes 0.16. A starter's ERA is about 0.26 runs higher than a comparable reliever's.
+
+```{r table1, echo = FALSE}
+med <- median(pitchers$ERA)
+p_val <- summary(final)$coefficients[, 4]
+kable(data.frame(Term = c("Intercept", "Strikeouts per 9", "Walks per 9", "Home runs per 9",
+                          "Hit batters per 9", "Starter (vs. reliever)"),
+                 Est = coef(final), Lo = confint(final)[, 1], Hi = confint(final)[, 2],
+                 p = ifelse(p_val < 0.001, "< 0.001", sprintf("%.3f", p_val)),
+                 ERA = c(NA, (sqrt(med) + coef(final)[-1])^2 - med)),
+      digits = 3, row.names = FALSE, booktabs = TRUE, format = "latex", linesep = "",
+      col.names = c("Term", "Estimate", "95% CI lower", "95% CI upper", "p-value", "Change in ERA"),
+      caption = "Final model for the square root of ERA (n = 389).")
+```
+
+To test the model on pitchers it had not seen, we randomly split the data into a training set of 272 pitchers (70%) and a testing set of 117 (30%), refit the final model on the training set, and squared its predictions to return to the ERA scale. The coefficients kept the same signs and similar sizes. The root mean squared error was 0.88 runs on the testing set compared with 0.77 on the training set, and the predictions explain 46.3% of the variation in testing-set ERA, far better than predicting the mean for everyone (error 1.20 runs). Predictions ran slightly low on average (by 0.14 runs) because squaring a predicted square root understates the mean, and misses were larger for relievers (average absolute error 0.77 vs. 0.59 runs for starters).
+
+```{r split}
+set.seed(325)
+train_rows <- sample(n, round(0.7 * n))
+train <- pitchers[train_rows, ]; test <- pitchers[-train_rows, ]
+train_fit <- update(final, data = train)
+test$pred <- predict(train_fit, newdata = test)^2
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+round(cbind(full_data = coef(final), training = coef(train_fit)), 3)
+round(c(train_rmse = rmse(train$ERA, fitted(train_fit)^2), test_rmse = rmse(test$ERA, test$pred),
+        test_R2 = 1 - sum((test$ERA - test$pred)^2) / sum((test$ERA - mean(test$ERA))^2),
+        mean_only_rmse = rmse(test$ERA, mean(train$ERA)), avg_bias = mean(test$ERA - test$pred)), 3)
+round(tapply(abs(test$ERA - test$pred), test$role, mean), 2)
+```
