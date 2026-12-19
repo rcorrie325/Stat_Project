@@ -1,0 +1,171 @@
+---
+title: "Final Project Code: Which Pitching Skills Drive Runs Allowed?"
+subtitle: "STAT 325 --- Data Analysis and Linear Models"
+author: "Ravi Corrie"
+date: "December 2026"
+output: pdf_document
+geometry: margin=0.75in
+header-includes:
+  - \makeatletter\def\verbatim@font{\footnotesize\ttfamily}\makeatother
+  - \let\oldShaded\Shaded\let\endoldShaded\endShaded
+  - \renewenvironment{Shaded}{\footnotesize\oldShaded}{\endoldShaded}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+                      comment = "")
+```
+
+This file contains all of the code behind the final paper, in the order the paper uses it.
+
+## 1. Data and cleaning (Methods)
+
+```{r data}
+library(tidyverse); library(MASS); library(car)
+select <- dplyr::select
+raw <- read.csv("mlb_2026_pitchers.csv")
+dim(raw)
+
+# Introduction: share of plate appearances ending in K, BB, HBP, or HR
+with(raw, sum(strikeOuts + baseOnBalls + hitByPitch + homeRuns) / sum(battersFaced))
+
+# Players removed by the 40-inning cutoff who are not pitchers (Ohtani, a two-way player, stays)
+table(raw$primary_position)
+sum(raw$primary_position != "P" & raw$innings_pitched_decimal < 40)
+
+pitchers <- raw %>%
+  filter(innings_pitched_decimal >= 40) %>%
+  mutate(ip = innings_pitched_decimal,
+         K9 = 9 * strikeOuts / ip, BB9 = 9 * baseOnBalls / ip,
+         HR9 = 9 * homeRuns / ip, HBP9 = 9 * hitBatsmen / ip, GOAO = groundOutsToAirouts,
+         both_roles = gamesStarted > 0 & gamesStarted < gamesPlayed,
+         hand = factor(throws, levels = c("R", "L"), labels = c("Right", "Left")),
+         role = factor(ifelse(gamesStarted >= gamesPlayed / 2, "Starter", "Reliever"))) %>%
+  select(name, ERA = era, ip, K9, BB9, HR9, HBP9, GOAO, hand, role, both_roles)
+n <- nrow(pitchers); n
+range(pitchers$ERA)
+sum(pitchers$both_roles)
+table(pitchers$role); table(pitchers$hand)
+sum(is.na(select(pitchers, ERA:role)))
+```
+
+## 2. Model selection (Results, paragraph 1)
+
+```{r selection}
+full_main <- lm(ERA ~ K9 + BB9 + HR9 + HBP9 + GOAO + hand + role, data = pitchers)
+summary(full_main)
+vif(full_main)
+
+# Interactions with role and with hand
+role_int <- update(full_main, . ~ (K9 + BB9 + HR9 + HBP9 + GOAO) * role + hand)
+hand_int <- update(full_main, . ~ (K9 + BB9 + HR9 + HBP9 + GOAO) * hand + role)
+anova(full_main, role_int, test = "F")
+anova(full_main, hand_int, test = "F")
+
+# Dropping GO/AO and hand together
+reduced <- lm(ERA ~ K9 + BB9 + HR9 + HBP9 + role, data = pitchers)
+anova(reduced, full_main, test = "F")
+
+# Stepwise selection by AIC
+formula(stepAIC(full_main, direction = "both", trace = 0))
+c(AIC_reduced = AIC(reduced), AIC_full = AIC(full_main))
+```
+
+## 3. Assumptions and transformation (Results, paragraph 2)
+
+```{r assumptions}
+shapiro.test(resid(reduced))
+bc <- boxcox(reduced, lambda = seq(0, 1.5, by = 0.01))
+lambda_hat <- bc$x[which.max(bc$y)]
+ci <- range(bc$x[bc$y > max(bc$y) - qchisq(0.95, 1) / 2])
+c(lambda_hat = lambda_hat, lower = ci[1], upper = ci[2])
+
+final <- lm(sqrt(ERA) ~ K9 + BB9 + HR9 + HBP9 + role, data = pitchers)
+shapiro.test(resid(final))
+ncvTest(final)              # constant variance vs. fitted values
+ncvTest(final, ~ role)      # constant variance vs. role
+
+# Sensitivity check: weight each pitcher by innings pitched
+weighted <- update(final, weights = ip)
+round(cbind(unweighted = coef(final), weighted = coef(weighted)), 3)
+summary(weighted)$coefficients
+
+# Selection tests repeated on the square-root scale
+sq_main <- update(full_main, sqrt(ERA) ~ .)
+anova(sq_main, update(role_int, sqrt(ERA) ~ .), test = "F")
+anova(sq_main, update(hand_int, sqrt(ERA) ~ .), test = "F")
+anova(final, sq_main, test = "F")
+
+# Influence and outliers
+k <- length(coef(final))
+c(max_cooks = max(cooks.distance(final)), cutoff = qf(0.5, k, n - k))
+big <- abs(rstudent(final)) > 3
+pitchers[big, c("name", "ERA", "ip", "role")]
+max(abs(coef(final) - coef(update(final, subset = !big))))
+```
+
+```{r fig1, fig.cap = "Standardized residuals before (top) and after (bottom) the square-root transformation of ERA.", fig.width = 7, fig.height = 3.6}
+diag_df <- bind_rows(
+  tibble(model = "Response: ERA", fitted = fitted(reduced), resid = rstandard(reduced)),
+  tibble(model = "Response: square root of ERA", fitted = fitted(final), resid = rstandard(final))) %>%
+  mutate(role = rep(pitchers$role, 2))
+plot_df <- bind_rows(
+  mutate(diag_df, panel = "Residuals vs. fitted values", x = fitted),
+  diag_df %>% group_by(model) %>%
+    mutate(panel = "Normal quantile plot", x = qnorm(ppoints(n()))[rank(resid)]) %>% ungroup()) %>%
+  mutate(panel = factor(panel, levels = c("Residuals vs. fitted values", "Normal quantile plot")))
+ggplot(plot_df, aes(x, resid, colour = role)) +
+  geom_point(alpha = 0.6, size = 0.8) +
+  geom_hline(data = filter(plot_df, panel == "Residuals vs. fitted values"),
+             aes(yintercept = 0), linetype = "dashed") +
+  geom_abline(data = filter(plot_df, panel == "Normal quantile plot"), aes(slope = 1, intercept = 0)) +
+  facet_wrap(model ~ panel, ncol = 2, scales = "free_x") +
+  labs(x = "Fitted value (left) or theoretical normal quantile (right)",
+       y = "Standardized residual", colour = "Role") + theme_bw(base_size = 10) +
+  theme(legend.position = "bottom", legend.margin = margin(0, 0, 0, 0))
+```
+
+## 4. Final model and Table 1 (Results, paragraph 3)
+
+```{r final}
+summary(final)
+confint(final)
+med <- median(pitchers$ERA); med
+eff <- (sqrt(med) + coef(final)[-1])^2 - med     # change in ERA for a median-ERA pitcher
+round(eff, 3)
+```
+
+## 5. Training and testing split (Results, paragraph 4)
+
+```{r split}
+set.seed(325)
+train_rows <- sample(n, round(0.7 * n))
+train <- pitchers[train_rows, ]; test <- pitchers[-train_rows, ]
+c(train = nrow(train), test = nrow(test))
+train_fit <- update(final, data = train)
+test$pred <- predict(train_fit, newdata = test)^2
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+round(cbind(full_data = coef(final), training = coef(train_fit)), 3)
+round(c(train_rmse = rmse(train$ERA, fitted(train_fit)^2), test_rmse = rmse(test$ERA, test$pred),
+        test_R2 = 1 - sum((test$ERA - test$pred)^2) / sum((test$ERA - mean(test$ERA))^2),
+        mean_only_rmse = rmse(test$ERA, mean(train$ERA)), avg_bias = mean(test$ERA - test$pred)), 3)
+round(tapply(abs(test$ERA - test$pred), test$role, mean), 2)
+```
+
+## 6. Numbers used in the Discussion
+
+```{r discussion}
+# FIP weights expressed per nine innings: 13 per HR, 3 per BB or HBP, -2 per K, each divided by 9
+round(c(HR = 13, BB_HBP = 3, K = -2) / 9, 2)
+
+# Ratio of the home-run effect to the other per-event effects
+round(eff["HR9"] / abs(eff[c("BB9", "HBP9", "K9")]), 1)
+
+# Effect of a one-standard-deviation change in each rate, for a median-ERA pitcher
+sds <- sapply(pitchers[, c("K9", "BB9", "HR9", "HBP9")], sd)
+round(sds, 2)
+round((sqrt(med) + coef(final)[c("K9", "BB9", "HR9", "HBP9")] * sds)^2 - med, 2)
+
+# Ground-ball tendency vs. home run rate
+cor(pitchers$GOAO, pitchers$HR9)
+```
